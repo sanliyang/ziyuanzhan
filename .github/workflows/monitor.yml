@@ -42,6 +42,10 @@ jobs:
         run: |
           python monitor.py
 
+      - name: Convert to LibreTV format
+        run: |
+          python convert_to_libretv.py
+
       - name: Clean old history files
         run: |
           cd docs/data
@@ -65,7 +69,3 @@ jobs:
 
       - name: Deploy to GitHub Pages
         uses: actions/deploy-pages@v4
-        
-      - name: Convert to LibreTV format
-        run: |
-          python convert_to_libretv.py
