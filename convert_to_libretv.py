@@ -1,10 +1,13 @@
+# convert_to_libretv.py
 import argparse
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-# 默认保留的直播源（来自你的 LibreTV 模板）
+# 默认保留的直播源（供 LibreTV 使用）
 DEFAULT_LIVE_SOURCES = [
     {
         "name": "国内电视 · IPTV-org",
@@ -22,16 +25,45 @@ DEFAULT_LIVE_SOURCES = [
     },
 ]
 
-# 成人源关键词，按需增删
+# 默认保留的 LunaTV 豆瓣自定义栏目
+DEFAULT_CUSTOM_CATEGORIES = [
+    {"name": "豆瓣高分", "type": "movie", "query": "豆瓣高分"},
+    {"name": "悬疑电影", "type": "movie", "query": "悬疑"},
+    {"name": "科幻电影", "type": "movie", "query": "科幻"},
+    {"name": "华语电影", "type": "movie", "query": "华语"},
+    {"name": "国产剧", "type": "tv", "query": "国产剧"},
+    {"name": "美剧", "type": "tv", "query": "美剧"},
+    {"name": "韩剧", "type": "tv", "query": "韩剧"},
+    {"name": "日本动画", "type": "tv", "query": "日本动画"},
+]
+
+# 成人源识别关键词，按需增删
 ADULT_KEYWORDS = (
-    "福利",
-    "伦理",
-    "成人",
-    "18+",
-    "禁片",
-    "涩",
-    "av",
+    "",
 )
+
+# 比特币标准 Base58 字母表（与 LunaTV 解码逻辑一致）
+BASE58_ALPHABET = (
+    "123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    "abcdefghijkmnopqrstuvwxyz"
+)
+
+
+def b58encode(raw: bytes) -> str:
+    """使用标准 Base58 编码字节串"""
+    if not raw:
+        return ""
+    num = int.from_bytes(raw, "big")
+    chars: list[str] = []
+    while num > 0:
+        num, rem = divmod(num, 58)
+        chars.append(BASE58_ALPHABET[rem])
+    for byte in raw:
+        if byte == 0:
+            chars.append(BASE58_ALPHABET[0])
+        else:
+            break
+    return "".join(reversed(chars))
 
 
 def is_adult_source(item: dict[str, Any]) -> bool:
@@ -40,6 +72,7 @@ def is_adult_source(item: dict[str, Any]) -> bool:
     parts = [
         str(item.get("name", "")),
         str(item.get("description", "")),
+        str(item.get("api", "")),
         " ".join(str(t) for t in tags),
     ]
     text = " ".join(parts).lower()
@@ -52,6 +85,24 @@ def normalize_api_url(raw_url: str) -> str:
     if len(url) > 8 and url.endswith("/"):
         return url.rstrip("/")
     return url
+
+
+def make_site_key(
+    api_url: str,
+    used_keys: set[str],
+) -> str:
+    """根据域名生成稳定的 LunaTV api_site key"""
+    host = urlparse(api_url).netloc.split(":")[0].lower()
+    base = re.sub(r"[^a-z0-9]+", "_", host).strip("_")
+    if not base:
+        base = "source"
+    key = base
+    idx = 2
+    while key in used_keys:
+        key = f"{base}_{idx}"
+        idx += 1
+    used_keys.add(key)
+    return key
 
 
 def find_latest_monitor_file(data_dir: Path) -> Path:
@@ -72,13 +123,13 @@ def find_latest_monitor_file(data_dir: Path) -> Path:
     )
 
 
-def convert_ziyuanzu_to_libretv(
+def extract_sorted_items(
     raw_data: dict[str, Any],
     only_alive: bool = True,
-) -> dict[str, Any]:
-    """将 ziyuanzu 监控 JSON 转为 LibreTV 格式"""
+) -> list[dict[str, Any]]:
+    """过滤、去重并按响应延迟升序返回监控条目"""
     resources = raw_data.get("resources") or []
-    valid_items: list[tuple[float, dict[str, Any]]] = []
+    scored: list[tuple[float, dict[str, Any]]] = []
 
     for item in resources:
         if not isinstance(item, dict):
@@ -100,18 +151,29 @@ def convert_ziyuanzu_to_libretv(
             lat = item.get("responseTime")
         is_num = isinstance(lat, (int, float))
         sort_key = float(lat) if is_num else float("inf")
-        valid_items.append((sort_key, item))
+        scored.append((sort_key, item))
 
-    valid_items.sort(key=lambda pair: pair[0])
+    scored.sort(key=lambda pair: pair[0])
 
-    sources: list[dict[str, Any]] = []
+    deduped: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    for _, item in valid_items:
+    for _, item in scored:
         api = normalize_api_url(str(item["api"]))
         if api in seen_urls:
             continue
         seen_urls.add(api)
+        deduped.append(item)
+    return deduped
 
+
+def build_libretv_payload(
+    raw_data: dict[str, Any],
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """构建 LibreTV 双源合集 JSON"""
+    sources: list[dict[str, Any]] = []
+    for item in items:
+        api = normalize_api_url(str(item["api"]))
         entry: dict[str, Any] = {
             "name": str(item.get("name") or api).strip(),
             "url": api,
@@ -138,9 +200,45 @@ def convert_ziyuanzu_to_libretv(
     }
 
 
+def build_lunatv_payload(
+    items: list[dict[str, Any]],
+    include_adult: bool = False,
+) -> dict[str, Any]:
+    """构建 LunaTV 配置 JSON（api_site + 自定义分类）"""
+    api_site: dict[str, dict[str, str]] = {}
+    used_keys: set[str] = set()
+
+    for item in items:
+        if not include_adult and is_adult_source(item):
+            continue
+        api = normalize_api_url(str(item["api"]))
+        key = make_site_key(api, used_keys)
+        site: dict[str, str] = {
+            "api": api,
+            "name": str(item.get("name") or api).strip(),
+        }
+        link = str(item.get("link") or "").strip()
+        if link:
+            site["detail"] = link
+        api_site[key] = site
+
+    return {
+        "cache_time": 7200,
+        "api_site": api_site,
+        "custom_category": DEFAULT_CUSTOM_CATEGORIES,
+    }
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    """格式化写入 JSON 文件"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    path.write_text(text, encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="将 ziyuanzu JSON 转为 LibreTV 格式"
+        description="将 ziyuanzu JSON 转为 LibreTV/LunaTV"
     )
     parser.add_argument(
         "-i",
@@ -154,9 +252,24 @@ def main() -> None:
         help="输出 LibreTV JSON 路径",
     )
     parser.add_argument(
+        "--lunatv-output",
+        default="docs/lunatv.json",
+        help="输出 LunaTV 明文 JSON 路径",
+    )
+    parser.add_argument(
+        "--lunatv-sub",
+        default="docs/lunatv_sub.txt",
+        help="输出 LunaTV Base58 订阅路径",
+    )
+    parser.add_argument(
         "--include-dead",
         action="store_true",
         help="是否包含离线源",
+    )
+    parser.add_argument(
+        "--lunatv-include-adult",
+        action="store_true",
+        help="LunaTV 是否保留成人源",
     )
     args = parser.parse_args()
 
@@ -168,21 +281,38 @@ def main() -> None:
 
     raw_text = in_path.read_text(encoding="utf-8")
     raw_data = json.loads(raw_text)
-    converted = convert_ziyuanzu_to_libretv(
+    items = extract_sorted_items(
         raw_data,
         only_alive=not args.include_dead,
     )
 
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_text = json.dumps(
-        converted,
-        ensure_ascii=False,
-        indent=2,
+    # 1. 输出 LibreTV 格式
+    libretv_data = build_libretv_payload(raw_data, items)
+    out_libre = Path(args.output)
+    write_json(out_libre, libretv_data)
+
+    # 2. 输出 LunaTV 明文与 Base58 订阅文件
+    lunatv_data = build_lunatv_payload(
+        items,
+        include_adult=args.lunatv_include_adult,
     )
-    out_path.write_text(out_text, encoding="utf-8")
-    count = len(converted["sources"])
-    print(f"转换完成: {in_path} -> {out_path} ({count}条)")
+    out_luna = Path(args.lunatv_output)
+    write_json(out_luna, lunatv_data)
+
+    compact_json = json.dumps(
+        lunatv_data,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    b58_text = b58encode(compact_json.encode("utf-8"))
+    out_sub = Path(args.lunatv_sub)
+    out_sub.parent.mkdir(parents=True, exist_ok=True)
+    out_sub.write_text(b58_text, encoding="utf-8")
+
+    n_libre = len(libretv_data["sources"])
+    n_luna = len(lunatv_data["api_site"])
+    print(f"LibreTV 输出: {out_libre} ({n_libre}条)")
+    print(f"LunaTV 输出: {out_luna} / {out_sub} ({n_luna}条)")
 
 
 if __name__ == "__main__":
