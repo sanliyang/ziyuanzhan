@@ -1,6 +1,6 @@
 import argparse
 import json
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -8,31 +8,46 @@ from typing import Any
 DEFAULT_LIVE_SOURCES = [
     {
         "name": "国内电视 · IPTV-org",
-        "url": "https://iptv-org.github.io/iptv/countries/cn.m3u",
+        "url": (
+            "https://iptv-org.github.io/"
+            "iptv/countries/cn.m3u"
+        ),
     },
     {
         "name": "港澳台及海外 · YueChan",
-        "url": "https://raw.githubusercontent.com/YueChan/Live/main/GNTV.m3u",
+        "url": (
+            "https://raw.githubusercontent.com/"
+            "YueChan/Live/main/GNTV.m3u"
+        ),
     },
 ]
 
-# 用于识别成人源的常见关键词，按需增删
-ADULT_KEYWORDS = ("")
+# 成人源关键词，按需增删
+ADULT_KEYWORDS = (
+    "福利",
+    "伦理",
+    "成人",
+    "18+",
+    "禁片",
+    "涩",
+    "av",
+)
 
 
 def is_adult_source(item: dict[str, Any]) -> bool:
-    """根据名称、描述和标签粗略判断是否属于成人源"""
+    """判断是否为成人源"""
     tags = item.get("tags") or []
-    text = " ".join([
+    parts = [
         str(item.get("name", "")),
         str(item.get("description", "")),
         " ".join(str(t) for t in tags),
-    ]).lower()
+    ]
+    text = " ".join(parts).lower()
     return any(kw in text for kw in ADULT_KEYWORDS)
 
 
 def normalize_api_url(raw_url: str) -> str:
-    """规范化采集接口地址，去除多余末尾斜杠（保留根路径斜杠）"""
+    """去掉接口末尾多余斜杠"""
     url = raw_url.strip()
     if len(url) > 8 and url.endswith("/"):
         return url.rstrip("/")
@@ -40,29 +55,31 @@ def normalize_api_url(raw_url: str) -> str:
 
 
 def find_latest_monitor_file(data_dir: Path) -> Path:
-    """自动查找最新的 monitor_*.json 或 latest.json"""
-    latest = data_dir / "latest.json"
-    if latest.exists():
-        return latest
-    candidates = sorted(
-        data_dir.glob("monitor_*.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
+    """查找最新的监控输出 JSON"""
+    candidates = list(data_dir.glob("monitor_*.json"))
+    for name in ("latest.json", "resources.json"):
+        p = data_dir / name
+        if p.exists():
+            candidates.append(p)
+    if candidates:
+        return max(
+            candidates,
+            key=lambda p: p.stat().st_mtime,
+        )
+    existing = [p.name for p in data_dir.glob("*.json")]
+    raise FileNotFoundError(
+        f"未在 {data_dir} 找到监控 JSON，已有: {existing}"
     )
-    if not candidates:
-        raise FileNotFoundError(f"在 {data_dir} 中未找到 latest.json 或 monitor_*.json")
-    return candidates[0]
 
 
 def convert_ziyuanzu_to_libretv(
     raw_data: dict[str, Any],
     only_alive: bool = True,
 ) -> dict[str, Any]:
-    """将 ziyuanzu 监控输出 JSON 转换为 LibreTV 订阅格式"""
+    """将 ziyuanzu 监控 JSON 转为 LibreTV 格式"""
     resources = raw_data.get("resources") or []
-
-    # 过滤可用站点并按响应延迟升序排序
     valid_items: list[tuple[float, dict[str, Any]]] = []
+
     for item in resources:
         if not isinstance(item, dict):
             continue
@@ -71,19 +88,22 @@ def convert_ziyuanzu_to_libretv(
             continue
 
         health = item.get("health") or {}
-        is_alive = health.get("is_alive") is True or item.get("status") == "ok"
-        if only_alive and not is_alive:
+        if "is_alive" in health:
+            alive = health.get("is_alive") is True
+        else:
+            alive = item.get("status") == "ok"
+        if only_alive and not alive:
             continue
 
-        latency = health.get("response_time_ms")
-        if latency is None:
-            latency = item.get("responseTime")
-        sort_key = float(latency) if isinstance(latency, (int, float)) else float("inf")
+        lat = health.get("response_time_ms")
+        if lat is None:
+            lat = item.get("responseTime")
+        is_num = isinstance(lat, (int, float))
+        sort_key = float(lat) if is_num else float("inf")
         valid_items.append((sort_key, item))
 
     valid_items.sort(key=lambda pair: pair[0])
 
-    # 构造并按 URL 去重
     sources: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     for _, item in valid_items:
@@ -102,16 +122,15 @@ def convert_ziyuanzu_to_libretv(
         entry["isAdult"] = is_adult_source(item)
         sources.append(entry)
 
-    # 提取快照日期与当前北京时间
-    timestamp = str(raw_data.get("timestamp") or "")
+    ts = str(raw_data.get("timestamp") or "")
     tz_cn = timezone(timedelta(hours=8))
     today_cn = datetime.now(tz_cn).strftime("%Y-%m-%d")
-    snapshot_date = timestamp[:10] if len(timestamp) >= 10 else today_cn
+    snap_date = ts[:10] if len(ts) >= 10 else today_cn
 
     return {
         "name": "LibreTV 双源合集",
         "version": 2,
-        "snapshotDate": snapshot_date,
+        "snapshotDate": snap_date,
         "preparedDate": today_cn,
         "upstreamCommits": {},
         "sources": sources,
@@ -120,23 +139,50 @@ def convert_ziyuanzu_to_libretv(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="将 ziyuanzu JSON 转换为 LibreTV 格式")
-    parser.add_argument("-i", "--input", help="输入 JSON 文件路径（默认自动查找 docs/data
-    下最新文件）")
-    parser.add_argument("-o", "--output", default="docs/libretv.json", help="输出 LibreTV JSON
-    路径")
-    parser.add_argument("--include-dead", action="store_true", help="是否包含离线源")
+    parser = argparse.ArgumentParser(
+        description="将 ziyuanzu JSON 转为 LibreTV 格式"
+    )
+    parser.add_argument(
+        "-i",
+        "--input",
+        help="输入 JSON 文件路径",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="docs/libretv.json",
+        help="输出 LibreTV JSON 路径",
+    )
+    parser.add_argument(
+        "--include-dead",
+        action="store_true",
+        help="是否包含离线源",
+    )
     args = parser.parse_args()
 
-    input_path = Path(args.input) if args.input else find_latest_monitor_file(Path("docs/data"))
-    raw_data = json.loads(input_path.read_text(encoding="utf-8"))
+    data_dir = Path("docs/data")
+    if args.input:
+        in_path = Path(args.input)
+    else:
+        in_path = find_latest_monitor_file(data_dir)
 
-    converted = convert_ziyuanzu_to_libretv(raw_data, only_alive=not args.include_dead)
+    raw_text = in_path.read_text(encoding="utf-8")
+    raw_data = json.loads(raw_text)
+    converted = convert_ziyuanzu_to_libretv(
+        raw_data,
+        only_alive=not args.include_dead,
+    )
 
-    output_path = Path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(converted, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"转换完成: {input_path} -> {output_path}（共 {len(converted['sources'])} 条可用源）")
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_text = json.dumps(
+        converted,
+        ensure_ascii=False,
+        indent=2,
+    )
+    out_path.write_text(out_text, encoding="utf-8")
+    count = len(converted["sources"])
+    print(f"转换完成: {in_path} -> {out_path} ({count}条)")
 
 
 if __name__ == "__main__":
