@@ -1,0 +1,46 @@
+{
+  "cache_time": 7200,
+  "api_site": {},
+  "custom_category": [
+    {
+      "name": "豆瓣高分",
+      "type": "movie",
+      "query": "豆瓣高分"
+    },
+    {
+      "name": "悬疑电影",
+      "type": "movie",
+      "query": "悬疑"
+    },
+    {
+      "name": "科幻电影",
+      "type": "movie",
+      "query": "科幻"
+    },
+    {
+      "name": "华语电影",
+      "type": "movie",
+      "query": "华语"
+    },
+    {
+      "name": "国产剧",
+      "type": "tv",
+      "query": "国产剧"
+    },
+    {
+      "name": "美剧",
+      "type": "tv",
+      "query": "美剧"
+    },
+    {
+      "name": "韩剧",
+      "type": "tv",
+      "query": "韩剧"
+    },
+    {
+      "name": "日本动画",
+      "type": "tv",
+      "query": "日本动画"
+    }
+  ]
+}
