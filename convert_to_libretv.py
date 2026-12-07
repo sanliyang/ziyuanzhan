@@ -38,9 +38,7 @@ DEFAULT_CUSTOM_CATEGORIES = [
 ]
 
 # 成人源识别关键词，按需增删
-ADULT_KEYWORDS = (
-    "",
-)
+ADULT_KEYWORDS = ()
 
 # 比特币标准 Base58 字母表（与 LunaTV 解码逻辑一致）
 BASE58_ALPHABET = (
